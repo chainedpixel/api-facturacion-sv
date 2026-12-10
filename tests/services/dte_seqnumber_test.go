@@ -282,3 +282,94 @@ func TestSequentialNumberServiceWithVariousConfigurations(t *testing.T) {
 		})
 	}
 }
+
+// TestSequentialNumberService_ReusesReleasedNumberWithoutGaps guards the no-gap rule: when a released number exists
+// (for example one rejected by Hacienda), it is reserved again and the counter is never incremented, so no gap is
+// created. The counter is only used when there is nothing to reuse or the released number was taken concurrently.
+func TestSequentialNumberService_ReusesReleasedNumberWithoutGaps(t *testing.T) {
+	test.TestMain(t)
+
+	rejectedCode := "096"
+	released := &dte_documents.ReservedSequence{
+		ID:             42,
+		BranchID:       1,
+		DTEType:        constants.FacturaElectronica,
+		SequenceNumber: 1906,
+		Status:         dte_documents.ReservationStatusReleased,
+		HaciendaCode:   &rejectedCode,
+	}
+
+	newService := func(t *testing.T) (dte_documents.SequentialNumberManager, *mocks.MockSequentialNumberRepositoryPort, *mocks.MockReservedSequenceRepositoryPort) {
+		ctrl := gomock.NewController(t)
+		t.Cleanup(ctrl.Finish)
+
+		seqMock := mocks.NewMockSequentialNumberRepositoryPort(ctrl)
+		authMock := mocks.NewMockAuthRepositoryPort(ctrl)
+		reservedMock := mocks.NewMockReservedSequenceRepositoryPort(ctrl)
+		authMock.EXPECT().GetByBranchID(gomock.Any(), uint(1)).Return(&user.User{YearInDTE: false}, nil)
+
+		return dte_documents.NewSequentialNumberService(seqMock, authMock, reservedMock), seqMock, reservedMock
+	}
+
+	t.Run("a number rejected by Hacienda is reused and the counter is not touched", func(t *testing.T) {
+		service, seqMock, reservedMock := newService(t)
+
+		reservedMock.EXPECT().GetOldestReleasedNumber(gomock.Any(), uint(1), constants.FacturaElectronica, gomock.Any()).Return(released, nil)
+		reservedMock.EXPECT().MarkAsReserved(gomock.Any(), uint(42), gomock.Not(gomock.Nil())).Return(nil)
+		seqMock.EXPECT().GetNext(gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+		reservedMock.EXPECT().Create(gomock.Any(), gomock.Any()).Times(0)
+
+		controlNumber, reservationID, err := service.ReserveNextNumber(context.Background(), constants.FacturaElectronica, 1,
+			utils.ToStringPointer("P001"), utils.ToStringPointer("M001"), "", false)
+
+		assert.NoError(t, err)
+		assert.Equal(t, "DTE-01-M001P001-000000000001906", controlNumber)
+		assert.Equal(t, uint(42), reservationID)
+	})
+
+	t.Run("a contingency reservation of a reused number has no expiration", func(t *testing.T) {
+		service, seqMock, reservedMock := newService(t)
+
+		reservedMock.EXPECT().GetOldestReleasedNumber(gomock.Any(), uint(1), constants.FacturaElectronica, gomock.Any()).Return(released, nil)
+		reservedMock.EXPECT().MarkAsReserved(gomock.Any(), uint(42), gomock.Nil()).Return(nil)
+		seqMock.EXPECT().GetNext(gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+
+		_, _, err := service.ReserveNextNumber(context.Background(), constants.FacturaElectronica, 1, nil, nil, "", true)
+		assert.NoError(t, err)
+	})
+
+	t.Run("the counter is used when there is nothing to reuse", func(t *testing.T) {
+		service, seqMock, reservedMock := newService(t)
+
+		reservedMock.EXPECT().GetOldestReleasedNumber(gomock.Any(), uint(1), constants.FacturaElectronica, gomock.Any()).Return(nil, nil)
+		reservedMock.EXPECT().MarkAsReserved(gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+		seqMock.EXPECT().GetNext(gomock.Any(), constants.FacturaElectronica, uint(1)).Return(1911, nil)
+		reservedMock.EXPECT().Create(gomock.Any(), gomock.Any()).DoAndReturn(
+			func(_ context.Context, r *dte_documents.ReservedSequence) (uint, error) {
+				assert.Equal(t, uint(1911), r.SequenceNumber)
+				assert.Equal(t, dte_documents.ReservationStatusReserved, r.Status)
+				return 7, nil
+			})
+
+		controlNumber, _, err := service.ReserveNextNumber(context.Background(), constants.FacturaElectronica, 1,
+			utils.ToStringPointer("P001"), utils.ToStringPointer("M001"), "", false)
+
+		assert.NoError(t, err)
+		assert.Equal(t, "DTE-01-M001P001-000000000001911", controlNumber)
+	})
+
+	t.Run("the counter is used when the released number was taken by a concurrent request", func(t *testing.T) {
+		service, seqMock, reservedMock := newService(t)
+
+		reservedMock.EXPECT().GetOldestReleasedNumber(gomock.Any(), uint(1), constants.FacturaElectronica, gomock.Any()).Return(released, nil)
+		reservedMock.EXPECT().MarkAsReserved(gomock.Any(), uint(42), gomock.Any()).Return(fmt.Errorf("record not found"))
+		seqMock.EXPECT().GetNext(gomock.Any(), constants.FacturaElectronica, uint(1)).Return(1911, nil)
+		reservedMock.EXPECT().Create(gomock.Any(), gomock.Any()).Return(uint(7), nil)
+
+		controlNumber, _, err := service.ReserveNextNumber(context.Background(), constants.FacturaElectronica, 1,
+			utils.ToStringPointer("P001"), utils.ToStringPointer("M001"), "", false)
+
+		assert.NoError(t, err)
+		assert.Equal(t, "DTE-01-M001P001-000000000001911", controlNumber)
+	})
+}
