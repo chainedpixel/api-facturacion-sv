@@ -41,6 +41,9 @@ func (r *ReservedSequenceRepository) Create(ctx context.Context, reservation *dt
 	return dbModel.ID, nil
 }
 
+// GetOldestReleasedNumber returns the lowest released number of the branch, DTE type and year so gaps are filled
+// in order. Numbers rejected by Hacienda are reusable; those reported as already registered are skipped, and so are
+// numbers that already belong to a persisted DTE of the branch (e.g. a contingency document rejected in its batch).
 func (r *ReservedSequenceRepository) GetOldestReleasedNumber(ctx context.Context, branchID uint, dteType string, year int) (*dte_documents.ReservedSequence, error) {
 	var dbModel db_models.ReservedSequenceNumber
 
@@ -55,8 +58,9 @@ func (r *ReservedSequenceRepository) GetOldestReleasedNumber(ctx context.Context
 		Where("dte_type = ?", dteType).
 		Where("year = ?", year).
 		Where("status = ?", dte_documents.ReservationStatusReleased).
-		Where("(hacienda_code IS NULL OR hacienda_code = '')").
-		Order("released_at ASC").
+		Where("(hacienda_code IS NULL OR hacienda_code <> ?)", dte_documents.HaciendaCodeAlreadyRegistered).
+		Where(notPersistedDocumentCondition).
+		Order("sequence_number ASC").
 		First(&dbModel).Error
 
 	if err == gorm.ErrRecordNotFound {

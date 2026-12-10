@@ -2,6 +2,7 @@ package repositories
 
 import (
 	"context"
+	"database/sql/driver"
 	"testing"
 	"time"
 
@@ -33,57 +34,111 @@ func newReservedSequenceMockDB(t *testing.T) (*gorm.DB, sqlmock.Sqlmock) {
 	return gormDB, mock
 }
 
-// TestReservedSequenceRepository_GetOldestReleasedNumber_FiltersHaciendaRejected guards
-// the regression where a control number rejected by Hacienda (status=RELEASED with a
-// non-empty hacienda_code) was reused on the next emission, retransmitted, rejected
-// again and locked the branch on the same number forever.
-//
-// After the fix, GetOldestReleasedNumber must only return reservations whose
-// hacienda_code is NULL or empty (released by TTL expiry or local errors before
-// reaching Hacienda).
-func TestReservedSequenceRepository_GetOldestReleasedNumber_FiltersHaciendaRejected(t *testing.T) {
+// releasedNumberArgs are the bind arguments GetOldestReleasedNumber must send: branch, DTE type, year, the RELEASED
+// status, the "already registered" Hacienda code that is never reused and the LIMIT 1 added by First.
+func releasedNumberArgs() []driver.Value {
+	return []driver.Value{uint(1), "01", 2026, dte_documents.ReservationStatusReleased, dte_documents.HaciendaCodeAlreadyRegistered, 1}
+}
+
+var reservationColumns = []string{
+	"id", "branch_id", "dte_type", "sequence_number", "year",
+	"status", "document_id", "reserved_at", "confirmed_at",
+	"released_at", "expires_at", "rejection_reason", "hacienda_code",
+	"is_contingency", "contingency_document_id",
+}
+
+// TestReservedSequenceRepository_GetOldestReleasedNumber_QueryRules pins every rule of the reuse query, one subtest per
+// rule, so removing or changing any of them breaks a test with a clear name. These rules are what keeps the control
+// number sequence without gaps and without duplicates.
+func TestReservedSequenceRepository_GetOldestReleasedNumber_QueryRules(t *testing.T) {
 	test.TestMain(t)
 
-	t.Run("query must include hacienda_code IS NULL OR empty filter", func(t *testing.T) {
+	rules := map[string]string{
+		"only RELEASED numbers of the branch, DTE type and year":                              `(?s)branch_id = \?.*dte_type = \?.*year = \?.*status = \?`,
+		"numbers rejected by Hacienda are reusable, only already registered ones are skipped": `hacienda_code IS NULL OR hacienda_code <> \?`,
+		"numbers owned by a persisted DTE (contingency) are never reused":                     `(?s)NOT EXISTS.*SELECT 1 FROM dte_details d.*JOIN dte_documents dd.*RIGHT\(d.control_number, 15\)`,
+		"lowest number is filled first":                                                       `ORDER BY sequence_number ASC`,
+	}
+
+	for name, pattern := range rules {
+		t.Run(name, func(t *testing.T) {
+			gormDB, mock := newReservedSequenceMockDB(t)
+			repo := repositories.NewReservedSequenceRepository(gormDB)
+
+			mock.ExpectQuery(pattern).WithArgs(releasedNumberArgs()...).WillReturnError(gorm.ErrRecordNotFound)
+
+			_, err := repo.GetOldestReleasedNumber(context.Background(), 1, "01", 2026)
+			assert.NoError(t, err)
+			assert.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
+
+	t.Run("the already registered code is 004", func(t *testing.T) {
+		assert.Equal(t, "004", dte_documents.HaciendaCodeAlreadyRegistered)
+	})
+
+	t.Run("the old filter that left Hacienda rejections unused is gone", func(t *testing.T) {
+		var captured string
+		db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherFunc(func(_, actual string) error {
+			captured = actual
+			return nil
+		})))
+		if err != nil {
+			t.Fatalf("failed to create sqlmock: %v", err)
+		}
+		gormDB, err := gorm.Open(mysql.New(mysql.Config{Conn: db, SkipInitializeWithVersion: true}), &gorm.Config{})
+		if err != nil {
+			t.Fatalf("failed to open gorm: %v", err)
+		}
+
+		mock.ExpectQuery("").WithArgs(releasedNumberArgs()...).WillReturnError(gorm.ErrRecordNotFound)
+		_, _ = repositories.NewReservedSequenceRepository(gormDB).GetOldestReleasedNumber(context.Background(), 1, "01", 2026)
+
+		assert.NotEmpty(t, captured)
+		assert.NotContains(t, captured, "hacienda_code = ''", "rejected numbers must not be excluded from reuse")
+		assert.NotContains(t, captured, "released_at ASC", "the lowest number, not the oldest release, must be reused first")
+		assert.NoError(t, mock.ExpectationsWereMet())
+	})
+}
+
+// TestReservedSequenceRepository_GetOldestReleasedNumber_ReusesRejectedNumbers checks that a number rejected by
+// Hacienda (e.g. 096) is returned for reuse and that "no rows" is surfaced as (nil, nil).
+func TestReservedSequenceRepository_GetOldestReleasedNumber_ReusesRejectedNumbers(t *testing.T) {
+	test.TestMain(t)
+
+	t.Run("returns a number rejected by Hacienda", func(t *testing.T) {
 		gormDB, mock := newReservedSequenceMockDB(t)
 		repo := repositories.NewReservedSequenceRepository(gormDB)
 
-		// Match the SQL emitted by GORM for the query, ensuring the filter is present.
-		// We don't pin the exact SQL, only assert that the hacienda_code clause is there.
-		mock.ExpectQuery("hacienda_code IS NULL OR hacienda_code = ''").
-			WithArgs(uint(1), "01", 2026, dte_documents.ReservationStatusReleased, 1).
-			WillReturnRows(sqlmock.NewRows([]string{
-				"id", "branch_id", "dte_type", "sequence_number", "year",
-				"status", "document_id", "reserved_at", "confirmed_at",
-				"released_at", "expires_at", "rejection_reason", "hacienda_code",
-				"is_contingency", "contingency_document_id",
-			}).AddRow(
-				42, 1, "01", 7959, 2026,
+		mock.ExpectQuery(`hacienda_code IS NULL OR hacienda_code <> \?`).
+			WithArgs(releasedNumberArgs()...).
+			WillReturnRows(sqlmock.NewRows(reservationColumns).AddRow(
+				42, 1, "01", 1906, 2026,
 				dte_documents.ReservationStatusReleased, nil, time.Now(), nil,
-				time.Now(), nil, nil, nil,
+				time.Now(), nil, "DOCUMENTO NO CUMPLE CON NORMATIVA DE CUMPLIMIENTO", "096",
 				false, nil,
 			))
 
 		result, err := repo.GetOldestReleasedNumber(context.Background(), 1, "01", 2026)
 		assert.NoError(t, err)
-		assert.NotNil(t, result, "released reservation without hacienda_code must be reusable")
-		assert.Equal(t, uint(7959), result.SequenceNumber)
+		if assert.NotNil(t, result, "a number rejected by Hacienda must be reusable") {
+			assert.Equal(t, uint(1906), result.SequenceNumber)
+			assert.Equal(t, uint(42), result.ID)
+		}
 		assert.NoError(t, mock.ExpectationsWereMet())
 	})
 
-	t.Run("returns nil when only MH-rejected released numbers exist", func(t *testing.T) {
+	t.Run("returns nil when no reusable released numbers exist", func(t *testing.T) {
 		gormDB, mock := newReservedSequenceMockDB(t)
 		repo := repositories.NewReservedSequenceRepository(gormDB)
 
-		// Simulates the production scenario: every RELEASED row in the DB has a
-		// hacienda_code (e.g. "004"), so the filtered query returns no rows.
-		mock.ExpectQuery("hacienda_code IS NULL OR hacienda_code = ''").
-			WithArgs(uint(1), "01", 2026, dte_documents.ReservationStatusReleased, 1).
+		mock.ExpectQuery(`hacienda_code IS NULL OR hacienda_code <> \?`).
+			WithArgs(releasedNumberArgs()...).
 			WillReturnError(gorm.ErrRecordNotFound)
 
 		result, err := repo.GetOldestReleasedNumber(context.Background(), 1, "01", 2026)
 		assert.NoError(t, err, "ErrRecordNotFound must be surfaced as (nil, nil)")
-		assert.Nil(t, result, "no reusable number should be returned when only MH-rejected ones exist")
+		assert.Nil(t, result)
 		assert.NoError(t, mock.ExpectationsWereMet())
 	})
 }
