@@ -25,3 +25,7 @@ const (
 	ReservationStatusConfirmed = "CONFIRMED"
 	ReservationStatusReleased  = "RELEASED"
 )
+
+// HaciendaCodeAlreadyRegistered is the Hacienda response code for a document that already exists in its records.
+// A number released with this code is never reused, because every new transmission with it would be rejected again.
+const HaciendaCodeAlreadyRegistered = "004"
